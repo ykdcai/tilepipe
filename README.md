@@ -1,86 +1,61 @@
-# 🦆 QuACK: A Quirky Assortment of CuTe Kernels 🦆
+# TilePipe
 
-Kernels are written in the [CuTe-DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html).
+MoE Communication and Overlap Kernels with CuteDSL
 
-## Installation
 
-``` bash
-# For CUDA 12.9:
-pip install quack-kernels
 
-# For CUDA 13.x:
-pip install 'quack-kernels[cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
+## Communication Kernels
 
-# Do not use uv for CUDA 13.x installs yet: it can race/install
-# nvidia-cutlass-dsl[cu13] in the wrong order (NVIDIA/cutlass#3259):
-# https://github.com/NVIDIA/cutlass/issues/3259
+Dispatch and combine, written as NVSHMEM push kernels over two copy backends: a SIMT copy loop and a TMA async-proxy path. Measured standalone, with the GEMM held out.
 
-# Optional: install NVIDIA matmul heuristics for better untuned GEMM configs
-pip install 'quack-kernels[heuristics]'
+Note that as the number of communication SMs increase, both implementations
+can achieve a relatively high nvlink utilization. In low-SM rank, which is important for communication-compute overlap, TMA-based kernels can achieve higher bandwidth.
 
-# Optional: JAX bindings (pulls in jax and jax-tvm-ffi)
-pip install 'quack-kernels[jax]'
-```
+![bandwidth](tilepipe-paper/figures/fig0_bandwidth.png)
 
-## Requirements
 
-- H100, B200/B300, or RTX 50 GPU
-- CUDA toolkit 12.9+
-- Python 3.12
-
-## Kernels 🐥
-
-- 🦆 RMSNorm forward + backward
-- 🦆 Softmax forward + backward
-- 🦆 Cross entropy forward + backward
-- 🦆 Layernorm forward
-- 🦆 Hopper gemm + epilogue
-- 🦆 Blackwell gemm + epilogue
-- 🦆 Blackwell GeForce gemm + epilogue
-
-## Usage
-
-```
-from quack import rmsnorm, softmax, cross_entropy
-```
-
-JAX bindings are also available for some kernels (see [docs/jax.md](docs/jax.md)):
-
-```
-from quack.softmax_jax import softmax
-```
-
-## Documentations
-
-- [JAX interface](docs/jax.md) — optional `jax` + `jax-tvm-ffi` bindings, see `quack/softmax_jax.py` for an example.
-
-[2025-07-10] We have a comprehensive
-[blogpost](media/2025-07-10-membound-sol.md) on how to get memory-bound kernels
-to speed-of-light, right in the comfort of Python thanks to the [CuTe-DSL](https://docs.nvidia.com/cutlass/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html).
-
-## Performance
-
-<div align="center">
-<figure>
-  <img
-  src="media/bf16_kernel_benchmarks_single_row.svg"
-  >
-</figure>
-</div>
-
-See our [blogpost](media/2025-07-10-membound-sol.md) for the details.
-
-## Development
-
-To set up the development environment:
 
 ```bash
-pip install -e '.[dev]'
-pre-commit install
-
-# For CUDA 13.x:
-pip install 'quack-kernels[dev,cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
-
-# Do not use uv for CUDA 13.x installs yet; use pip instead.
-# See https://github.com/NVIDIA/cutlass/issues/3259
+uv run torchrun --nproc-per-node 8 tilepipe/moe_comm.py \
+  [--test-tma-dispatch | --test-push-combine] --comm-impl [simt | tma] \
+  --token-sweep 2048,4096,8192,16384 --dispatch-ctas 8,12,16,24,36,48 \
+  --iterations 20 --warmup_iterations 5 --results-dir bench_results/repro
 ```
+
+## Overlap
+
+Fine-grained communication compute overlap is achieved with per-tile synchornization semaphores. The SM of each GPU is partitioned for the compute and communication kernel.
+In the producer kernel, after a tile finishes,
+it increments a semaphore that the consumer kernel waits on. 
+
+Because gemm kernels require a specific execution pattern to maximize L2 cache reuse such as
+expert-major, the **schedule** of the communication kernel is design to accomodate this order with **earliest-deadline first scheduling** that intuitively *unblocks the consumer kernel as soon as possible to maximize overlap*. Also, **synchonization granularity** (per tile/token/expert)
+can have noticable impact on performance: a finer graiend synchonization could
+potentially unblock communication sooner, but it adds more flag-setting overhead in the producer kernel and can disrupt the pipeline of gemm kernels.
+
+The result of dispatch and combine kernel performance is shown below, and a time
+breakdown of the kernels are shown below. We included more detailed analysis in `tilepipe/docs`.
+
+![overlap gain](tilepipe-paper/figures/fig3_overlap_gain.png)
+
+
+![GEMM to combine](tilepipe-paper/figures/fig5_gantt.png)
+
+![dispatch to GEMM](tilepipe-paper/figures/fig6_gantt_dispatch.png)
+
+
+The commands to reproduce the results are below:
+```bash
+# GEMM -> combine
+uv run torchrun --nproc-per-node 8 tilepipe/gemm_combine.py \
+  --token-sweep 2048,4096,8192,16384 --results-dir bench_results/repro
+
+# dispatch -> GEMM
+uv run torchrun --nproc-per-node 8 tilepipe/dispatch_gemm.py \
+  --gemm-n 4096 --experts 256 --copy simt --comm-warps 32 \
+  --comm-sms 8,12,16,24,36 --token-sweep 2048,4096,8192,16384 \
+  --results-dir bench_results/repro
+```
+
+GEMM kernel is based on [QuACK](https://github.com/Dao-AILab/quack) (Apache-2.0), see
+[ATTRIBUTION.md](ATTRIBUTION.md).
